@@ -53,7 +53,7 @@ from steps import StepHub
 from vault import Vault, make_router as make_vault_router, with_vault
 from telegram import Telegram
 from memory import PROMPT as MEMORY_PROMPT, Memory, make_memory_tools
-from ptt import PushToTalk, PushToTalkStop, make_listening_tool
+from ptt import SESSION, PushToTalk, PushToTalkStop, answer_hint, make_listening_tool
 from wake import handle_client_message, make_dismiss, make_wake
 
 load_dotenv(REPO_ROOT / ".env")
@@ -71,7 +71,7 @@ registry = Registry(DATA / "harness.db")
 registry.expire_open()  # questions left open by a previous run can no longer be answered
 registry.close_unfinished()  # and no errand survived it: none shows as running
 sessions = set()  # open sessions' runners, cancelled when the server is stopped
-relay = Relay(registry, local=cfg.provider == "ollama")  # questions framed for a small local model
+relay = Relay(registry, local=cfg.provider == "ollama", answer_hint=answer_hint)  # questions framed for a small local model
 MEMORY = Memory(DATA / "memory")  # profile, notes and memory files (#25, #26); off if unusable
 MEMORY.ensure()
 HOOK_TOKEN = load_token(DATA / "hook-token")
@@ -204,7 +204,9 @@ async def bot(runner_args: RunnerArguments):
 
     errands = ErrandFeed(registry, send_gui)  # the orb shows running errands and a waiting question (gui.py)
     wake = make_wake(cfg.wake_phrases, cfg.awake_timeout, send_gui,
-                     hold=lambda: relay.holds_awake or ptt.active, manual=lambda: ptt.manual)  # the window restarts when Nova finishes speaking
+                     hold=lambda: relay.holds_awake or ptt.active, 
+                     # A question takes a plain "yes", unless the user chose push-to-talk for the session.
+                     manual=lambda: ptt.manual and (SESSION["push_to_talk"] or not relay.asking))  # the window restarts when Nova finishes speaking
     stt = make_stt(cfg)
     ptt = PushToTalk(wake, stt, lambda frame: holder["worker"].queue_frame(frame))  # `voice-instinct talk`
 

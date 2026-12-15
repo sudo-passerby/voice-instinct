@@ -229,6 +229,8 @@ class ParakeetSTTService(SegmentedSTTService):
             await self.stop_processing_metrics()
             if text:  # never logged: until the wake phrase this is whatever the room is saying
                 yield TranscriptionFrame(text, self._user_id, time_now_iso8601())
+        except Exception as e:  # one lost segment: the turn push-to-talk is ending must still end (below)
+            await self.push_error(f"{self}: transcription failed: {e}", exception=e)
         finally:
             self._decoded += 1  # after its transcript: a press while it decodes waits for it (end_turn)
         if self._stop_after is not None and self._decoded >= self._stop_after:

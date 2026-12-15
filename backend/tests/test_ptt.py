@@ -11,7 +11,7 @@ from pipecat.processors.aggregators.llm_response_universal import LLMContextAggr
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.turns.user_turn_strategies import UserTurnStrategies, default_user_turn_start_strategies
 
-from ptt import PushToTalk, PushToTalkStop
+from ptt import SESSION, PushToTalk, PushToTalkStop
 from services import ParakeetSTTService
 from wake import make_wake
 
@@ -46,7 +46,7 @@ def talk(n=5):
     return [VADUserStartedSpeakingFrame(), *audio(SPEECH, n), VADUserStoppedSpeakingFrame()]
 
 
-async def converse(frames, presses, decode_secs=0.0, quiet=None, rec=None):
+async def converse(frames, presses, decode_secs=0.0, quiet=None, rec=None, asking=lambda: False):
     """`presses`: seconds after the previous press at which Win+P is pressed, or a callable(wake, ptt)."""
     ctx, sent = LLMContext(), []
 
@@ -55,7 +55,8 @@ async def converse(frames, presses, decode_secs=0.0, quiet=None, rec=None):
 
     stt = ParakeetSTTService(recognizer=rec or Numbered(decode_secs))
     stt.PAUSE_SECS = 0.2
-    wake = make_wake(["hey nova"], 10, send, hold=lambda: ptt.active, manual=lambda: ptt.manual)  # as in bot.py
+    wake = make_wake(["hey nova"], 10, send, hold=lambda: ptt.active, 
+                     manual=lambda: ptt.manual and (SESSION["push_to_talk"] or not asking()))  # as in bot.py
     ptt = PushToTalk(wake, stt, stt.queue_frame)
     if quiet:
         ptt.QUIET_SECS = quiet
@@ -228,11 +229,11 @@ def test_push_to_talk_mode_for_the_session_ignores_background_speech_even_after_
     SESSION["push_to_talk"] = True
     try:
         rec = Script("hey nova book a table", "the tv in the next room", "hey nova what time is it")
-        frames = [*talk(), *gap(), *talk(), *gap(), *talk(), *gap(1.5)]
+        frames = [*talk(), *gap(3.0), *talk(), *gap(), *talk(), *gap(3.0)]  # the first turn ends, then the TV speaks
         users, ptt = asyncio.run(converse(frames, presses=[], rec=rec))
     finally:
         SESSION["push_to_talk"] = False
-    assert "the tv in the next room" not in " ".join(users) and "what time is it" in " ".join(users)
+    assert users == ["hey nova book a table", "hey nova what time is it"]
 
 
 def test_switching_modes_by_voice():
@@ -250,3 +251,66 @@ def test_switching_modes_by_voice():
     assert not SESSION["push_to_talk"] and not ptt.manual
     asyncio.run(tool(SimpleNamespace(result_callback=cb), "loud"))
     assert out[-1]["status"] == "error" and not SESSION["push_to_talk"]
+
+
+def test_a_pause_inside_a_hey_nova_request_keeps_it_whole_in_push_to_talk_mode():
+    SESSION["push_to_talk"] = True
+    try:
+        frames = [*talk(), *audio(SILENCE, 3), SleepFrame(sleep=0.35), *talk(), *gap(3.0)]
+        users, _ = asyncio.run(converse(frames, presses=[], rec=Script("hey nova book a table", "for two people tonight")))
+    finally:
+        SESSION["push_to_talk"] = False
+    assert users == ["hey nova book a table for two people tonight"]
+
+
+def test_a_plain_yes_answers_a_question_after_a_push_to_talk_turn_but_not_in_push_to_talk_mode():
+    def run(session):
+        SESSION["push_to_talk"] = session
+        try:
+            frames = [*talk(), *gap(0.6), *talk(), *gap(3.0)]
+            return asyncio.run(converse(frames, presses=[(0.05, None), (0.5, None)], asking=lambda: True,
+                                        rec=Script("book a table", "yes please")))[0]
+        finally:
+            SESSION["push_to_talk"] = False
+    assert run(False) == ["book a table", "yes please"]
+    assert run(True) == ["book a table"]
+
+
+def test_a_press_during_the_goodbye_keeps_listening():
+    async def bye(wake, ptt):
+        wake.wake("shown")
+        wake.dismiss(grace=0.3)
+    frames = [SleepFrame(sleep=0.5), *talk(), *gap(0.5)]
+    users, _ = asyncio.run(converse(frames, presses=[(0.02, bye), (0.1, None), (0.9, None)], rec=Script("one more thing")))
+    assert users == ["one more thing"]
+
+
+class Broken(Numbered):
+    def decode_stream(self, s):
+        raise RuntimeError("decode failed")
+
+
+def test_a_failed_transcription_still_ends_the_turn():
+    users, ptt = asyncio.run(converse([*talk(), *gap(1.0)], presses=[(0.05, None), (0.15, None)], rec=Broken()))
+    assert ptt._state == "idle" and len(converse.stops) == 1
+
+
+def test_hiding_the_orb_mid_sentence_drops_what_was_said():
+    frames = [*talk(), *gap(0.4), SleepFrame(sleep=6.0)]
+    users, _ = asyncio.run(converse(frames, presses=[(0.05, None), (0.6, hide)], rec=Script("secret words")))
+    assert users == []
+
+
+def test_background_speech_after_a_third_press_is_still_ignored():
+    frames = [*talk(), *gap(0.2), SleepFrame(sleep=6.0), *talk(), *gap(3.0)]
+    rec = Script("book a table", "the tv")
+    rec.decode_secs = 1.0  # the third press comes while the words are still being decoded
+    users, ptt = asyncio.run(converse(frames, presses=[(0.05, None), (0.45, None), (0.1, None)], rec=rec))
+    assert users == ["book a table"]
+
+
+def test_a_lost_stop_gives_up_even_with_a_tv_on():
+    ptt = PushToTalk(make_wake(["hey nova"], 10, None), None, None)
+    ptt._state, ptt._heard = "ending", time.monotonic() - ptt.ENDING_SECS - 1
+    ptt.heard()  # background speech
+    assert ptt.state == "idle" and ptt.manual

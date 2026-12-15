@@ -80,7 +80,8 @@ def frame_question(q, session, local=False):
 
 
 class Relay:
-    def __init__(self, registry, local=False):
+    def __init__(self, registry, local=False, answer_hint=lambda: ""):
+        self.answer_hint = answer_hint  # how to answer right now, when a plain reply isn't heard (ptt.py)
         self.reg, self.local = registry, local  # local: frame questions for a small local model (frame_question)
         self._task = self._context = None
         self._sessions: list = []  # every live (task, context), newest last; the newest is attached
@@ -291,7 +292,7 @@ class Relay:
             self._current = qid
             self._sync_tools()  # answer_question is offered from now until it is closed
             logger.info(f"question {qid} asked")
-            text = frame_question(q, self.reg.get_session(q["session_id"]), local=self.local)
+            text = self.answer_hint() + frame_question(q, self.reg.get_session(q["session_id"]), local=self.local)
             if self.on_question:
                 try:
                     self.on_question()

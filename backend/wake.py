@@ -24,6 +24,7 @@ class ProgrammaticWake(WakePhraseUserTurnStartStrategy):
         # While it returns True (after a push-to-talk turn, ptt.py), awake listens only for the wake phrase:
         # background sound can neither interrupt the answer nor start a turn.
         self._manual = manual
+        self._turn_open = False  # a user turn is running: everything said belongs to it, manual or not
         self._early_wake = None
         self._dismissing = None  # a timer while a dismissal waits for the goodbye line (#32)
 
@@ -33,8 +34,16 @@ class ProgrammaticWake(WakePhraseUserTurnStartStrategy):
             reason, self._early_wake = self._early_wake, None
             self.wake(reason)
 
+    async def handle_user_turn_started(self):
+        self._turn_open = True
+        await super().handle_user_turn_started()
+
+    async def handle_user_turn_stopped(self):
+        self._turn_open = False
+        await super().handle_user_turn_stopped()
+
     async def process_frame(self, frame):
-        if not (self.awake and self._manual()):
+        if self._turn_open or not (self.awake and self._manual()):
             return await super().process_frame(frame)
         await BaseUserTurnStartStrategy.process_frame(self, frame)
         if isinstance(frame, BotSpeakingFrame):
@@ -58,6 +67,8 @@ class ProgrammaticWake(WakePhraseUserTurnStartStrategy):
         """Wake without the phrase (for example to hear the reply to a Claude question)."""
         if reason == "reply" and self._dismissing:
             return  # the goodbye line itself: stay dismissed
+        if reason == "talk":
+            self._cancel_dismiss()  # the user pressed to say more: the goodbye no longer puts Nova to sleep
         if self._timeout_task is None:  # not set up yet (a reconnect with a question open)
             self._early_wake = reason
         elif not self.awake:

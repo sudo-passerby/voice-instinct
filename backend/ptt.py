@@ -23,10 +23,18 @@ from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 SESSION = {"push_to_talk": False}
 
 
+def answer_hint() -> str:
+    """For the relay: in push-to-talk mode a plain "yes" is not heard, so the question has to say how to answer."""
+    return ("End your question by telling the user to press the talk key, or say your name first, to answer.\n"
+            if SESSION["push_to_talk"] else "")
+
+
 class PushToTalk:
     # A press never followed by another (muted, walked away) must not keep Nova awake without the
     # wake phrase forever: this long without speech, it turns itself off.
     QUIET_SECS = 60.0
+    # After the second press the stop must come through within this, whatever the room is saying meanwhile.
+    ENDING_SECS = 20.0
 
     def __init__(self, wake, stt, queue):
         self._state = "idle"  # idle, talking, ending (the second press, until the stop goes through)
@@ -34,8 +42,13 @@ class PushToTalk:
         self._heard = 0.0
         self._manual = False  # after a push-to-talk turn, until Nova sleeps or hears its name (wake.py)
         # Hiding the orb or saying bye puts Nova to sleep (wake.sleep, past the hold): push-to-talk ends too.
-        wake.add_event_handler("on_wake_phrase_timeout", lambda *_: self.cancel("asleep", manual=False))
+        wake.add_event_handler("on_wake_phrase_timeout", self._slept)
         wake.add_event_handler("on_wake_phrase_detected", self._woke)
+
+    async def _slept(self, wake):
+        if self._state != "idle":
+            await wake.trigger_reset_aggregation()  # hidden mid-sentence: what was said is dropped, not answered
+        self.cancel("asleep", manual=False)
 
     def _woke(self, _wake, reason):
         if reason not in self.REASONS:
@@ -50,8 +63,11 @@ class PushToTalk:
 
     @property
     def state(self) -> str:
-        if self._state != "idle" and time.monotonic() - self._heard > self.QUIET_SECS:
-            self.cancel("nothing heard")
+        quiet = time.monotonic() - self._heard
+        if self._state == "talking" and quiet > self.QUIET_SECS:
+            self.cancel("nothing heard", manual=True)
+        elif self._state == "ending" and quiet > self.ENDING_SECS:
+            self.cancel("the stop never came", manual=True)
         return self._state
 
     @property
@@ -59,7 +75,8 @@ class PushToTalk:
         return self.state != "idle"
 
     def heard(self):
-        self._heard = time.monotonic()
+        if self._state == "talking":  # not while ending: a TV must not keep a lost stop waiting
+            self._heard = time.monotonic()
 
     def stopped(self):
         """The second press's stop went through: the turn has ended, and push-to-talk owns what follows."""
@@ -90,10 +107,11 @@ class PushToTalk:
             # into a turn start, which interrupts Nova if it is still answering.
             await self._queue(ProposedUserStartedSpeakingFrame())
         elif self.state == "talking":
+            self.heard()  # ENDING_SECS counts from this press
             self._state = "ending"
             await self._stt.end_turn()
         else:
-            self.cancel("third press")  # a third press while a stop never came: never leave Smart Turn paused
+            self.cancel("third press", manual=True)  # a third press while a stop never came: never leave Smart Turn paused
 
 
 class PushToTalkStop(TurnAnalyzerUserTurnStopStrategy):
