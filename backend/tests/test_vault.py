@@ -15,7 +15,7 @@ from hooks import SIGNED_IN_NO_PAY, HookBridge
 from registry import Registry
 from tests.test_hooks import FakeRelay, _answer, _click, _page
 from autonomy import _BROWSER_DENY
-from vault import Keyring, Vault, fill_page, https_site, make_router, site_of, totp, with_vault
+from vault import Keyring, NotASignIn, Vault, _drop_page, fill_page, https_site, make_router, site_of, totp, with_vault
 
 
 def test_codes_match_rfc_6238():
@@ -389,6 +389,8 @@ def test_nova_never_pays_on_any_host_of_a_site_it_signed_in_to_even_after_its_lo
     ask = lambda url: asyncio.run(v.signed_in(url))
     secret_tool("login.shop.co.in")
     assert ask("https://www.shop.co.in/cart") and not ask("https://other.co.in/cart")
+    secret_tool("pvr.in")
+    assert ask("https://www.pvr.in/cart") and not ask("https://abc.in/cart")
     v._remember("netflix.com")
     secret_tool(locked="1")
     assert ask("https://www.netflix.com/plan") and not ask("https://zomato.com/")
@@ -408,7 +410,7 @@ def test_a_no_is_asked_once(monkeypatch):
 
 
 def test_the_agent_cannot_read_what_the_page_sent():
-    for t in ("browser_network_request", "browser_network_requests"):
+    for t in ("browser_network_request", "browser_network_requests", "browser_console_messages"):
         assert f"mcp__browser__{t}" in _BROWSER_DENY
 
 
@@ -423,6 +425,7 @@ def test_no_browser_tool_runs_while_the_vault_is_filling():
     ("https://www.amazon.in/cart", "browser_press_key", {"key": "Enter"}, "", True),
     ("https://www.amazon.in/checkout/step1", "browser_click", {"element": "Submit", "ref": "e1"}, '- button "Submit" [ref=e1]', True),
     ("https://www.amazon.in/s", "browser_press_key", {"key": "Enter"}, "", False),  # a search
+    ("https://www.amazon.in/cart", "browser_click", {"element": "x", "ref": "e1"}, '- link "Continue shopping" [ref=e1]', False),
     ("https://www.amazon.in/cart", "browser_click", {"element": "Delete", "ref": "e1"}, '- button "Delete" [ref=e1]', False),
     ("https://zomato.com/cart", "browser_press_key", {"key": "Enter"}, "", False)])
 def test_enter_and_plain_buttons_on_a_signed_in_checkout_are_refused(url, tool, inp, node, refused):
@@ -431,3 +434,56 @@ def test_enter_and_plain_buttons_on_a_signed_in_checkout_are_refused(url, tool, 
     b.ask = None  # asking would fail: these are refused or let through
     out = asyncio.run(b.on_pre_tool_use({"session_id": "s1", "tool_name": f"mcp__browser__{tool}", "tool_input": inp}))
     assert bool(out) == refused
+
+
+@pytest.mark.parametrize("url,html", [
+    ("https://shop.example.test/review", '<form action="/paid"><input name="email" type="email"><button>Place order - Rs 500</button></form>'),
+    ("https://shop.example.test/review", '<div><input name="email" type="email"><button onclick="location=`/paid`">Proceed to pay Rs 500</button></div>'),
+    ("https://shop.example.test/checkout", '<form action="/paid"><input name="email" type="email"><button>Continue</button></form>')])
+def test_real_sign_in_never_presses_a_button_that_pays(tmp_path, url, html):
+    async def run(ws):
+        with pytest.raises(NotASignIn):
+            await fill_page(ws, "example.test", "me@example.com", "HUNTER2secret", None, settle=0.5)
+    _, values, seen = asyncio.run(_serve(_exe(), tmp_path, html, url, run))
+    assert values == [""] and not any("paid" in u for u in seen)
+
+
+def test_real_a_pop_up_after_a_failed_sign_in_does_not_hold_the_browser(tmp_path):
+    alerts = """<form onsubmit="event.preventDefault(); alert('Invalid password')"><input name="email" type="email">
+<input name="pw" type="password"><button>Log in</button></form>"""
+    run = lambda ws: asyncio.wait_for(fill_page(ws, "example.test", "me@example.com", "HUNTER2secret", None, settle=0.5), 15)
+    out, values, _ = asyncio.run(_serve(_exe(), tmp_path, alerts, "https://login.example.test/", run))
+    assert out[0] == ["username", "password"] and values == ["me@example.com", ""]
+
+
+def test_a_fill_that_never_ends_closes_its_tab_and_frees_the_browser(monkeypatch):
+    bridge, dropped = FakeBridge(), []
+    v, _ = _vault(monkeypatch, {"amazon.in": {"username": "u", "password": "pw"}}, bridge)
+
+    async def forever(*a):
+        await asyncio.sleep(60)
+
+    async def drop(endpoint, page_id):
+        assert "s1" in bridge.filling  # before anything may look at the page again
+        dropped.append(endpoint)
+    v._fill = forever
+    monkeypatch.setattr("vault.FILL_LIMIT", 0.1)
+    monkeypatch.setattr("vault._drop_page", drop)
+    assert "stopped answering" in asyncio.run(v.sign_in("s1")) and dropped and not bridge.filling
+
+
+def test_real_dropping_a_page_leaves_a_working_browser(tmp_path):
+    async def go():
+        b = await launch(_exe(), profile=tmp_path / "profile")
+        try:
+            async def tabs():
+                async with aiohttp.ClientSession() as s, s.get(f"{b.endpoint}/json/list") as r:
+                    return [t["id"] for t in await r.json(content_type=None) if t["type"] == "page"]
+            old = await tabs()
+            await _drop_page(b.endpoint, old[0])
+            await asyncio.sleep(0.3)
+            return old, await tabs()
+        finally:
+            await b.close()
+    old, new = asyncio.run(go())
+    assert len(new) == 1 and new != old

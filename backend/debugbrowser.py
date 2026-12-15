@@ -58,13 +58,18 @@ class Browser:
                 await self._quit()
             except Exception as e:  # killed below instead
                 logger.warning(f"the vault browser did not close by itself: {e!r}")
+            finally:  # a cancelled close must not leave it running on the profile
+                self._kill()
+        self._kill()
+        await self.proc.wait()
+        if not self.keep:  # the vault's signed-in profile stays
+            shutil.rmtree(self.profile, ignore_errors=True)
+
+    def _kill(self):
         try:
             os.killpg(self.proc.pid, signal.SIGKILL)  # its renderer and GPU children too
         except ProcessLookupError:
             pass
-        await self.proc.wait()
-        if not self.keep:  # the vault's signed-in profile stays
-            shutil.rmtree(self.profile, ignore_errors=True)
 
 
 async def launch(exe, timeout=10, hide_env=(), profile=None):

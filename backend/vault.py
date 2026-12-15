@@ -29,7 +29,10 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from loguru import logger
 
+from confirm import MONEY_WORDS, PAY_PAGE
+
 APP = "voice-instinct"  # the keyring attribute every login carries
+FILL_LIMIT = 30  # seconds one fill may take; the errand's browser tools wait meanwhile (hooks.py)
 SETTLE = 4  # seconds after submitting before the password is cleared and the tool returns
 
 
@@ -78,11 +81,14 @@ def site_of(host, sites):
     return next((s for s in sorted(sites, key=len, reverse=True) if host == s or host.endswith("." + s)), None)
 
 
+_SECOND_LEVEL = {"co", "com", "net", "org", "gov", "ac", "edu", "res", "nic", "gen", "firm", "ind", "mil", "or", "ne", "go"}
+
+
 def domain(host):
     """The host's registrable domain, near enough (shop.co.in for www.shop.co.in): only the no-pay rule uses it,
     where matching too much is the safe side."""
     parts = (host or "").lower().rstrip(".").split(".")
-    n = 3 if len(parts) > 2 and len(parts[-1]) == 2 and len(parts[-2]) <= 3 else 2
+    n = 3 if len(parts) > 2 and len(parts[-1]) == 2 and parts[-2] in _SECOND_LEVEL else 2
     return ".".join(parts[-n:])
 
 
@@ -119,6 +125,20 @@ _FILL = """(a) => {
   const user = text.find(e => /username|email/.test(e.autocomplete) || e.type === 'email')
     || text.find(e => /user|email|login|phone|mobile|account/i.test(words(e)))
     || (pw ? text.filter(e => e.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING).pop() : null);
+  const last = pw || (code && a.code ? code : null) || (user && a.username ? user : null);
+  const wantsCode = !!code && !pw && !a.code;
+  if (!last) return {filled: [], wantsCode};
+  const submits = e => e.matches('button:not([type]), button[type=submit], input[type=submit], input[type=image]');
+  const label = e => (e.innerText || e.value || e.getAttribute('aria-label') || e.alt || '').trim();
+  const signsIn = e => /^(sign.?in|log.?in|submit|continue|next|verify|proceed)\\b/i.test(label(e))
+    && !/google|apple|facebook|microsoft|github|sso/i.test(label(e));
+  // The button Enter presses (a form's first submit button), or the one to click where Enter does nothing.
+  const enters = last.form && [...last.form.querySelectorAll('button, input')].find(submits);
+  let button = enters;
+  for (let box = last.parentElement; box && !button; box = box.parentElement)
+    button = [...box.querySelectorAll('button, input[type=button], input[type=submit], [role=button], a')]
+      .find(e => e.offsetParent !== null && signsIn(e));
+  if (a.look) return {button: button ? label(button) : ''};  // vault.py checks it isn't a paying button
   const set = (e, v) => {
     e.focus();
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, v);
@@ -129,25 +149,11 @@ _FILL = """(a) => {
   if (user && a.username) { set(user, a.username); filled.push('username'); }
   if (pw) { set(pw, a.password); filled.push('password'); }
   if (code && a.code && !pw) { set(code, a.code); filled.push('code'); }
-  const wantsCode = !!code && !pw && !a.code;
-  if (!filled.length) return {filled, wantsCode};
-  const last = filled.includes('password') ? pw : filled.includes('code') ? code : user;
   last.focus();
-  const submits = e => e.matches('button:not([type]), button[type=submit], input[type=submit], input[type=image]');
-  if (last.form && [...last.form.elements].some(e => submits(e)) || last.form?.querySelector('input[type=image]'))
-    return {filled, wantsCode};
-  const label = e => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim();
-  const signsIn = e => /^(sign.?in|log.?in|submit|continue|next|verify|proceed)\\b/i.test(label(e))
-    && !/google|apple|facebook|microsoft|github|sso/i.test(label(e));
-  for (let box = last.parentElement; box; box = box.parentElement) {
-    const b = [...box.querySelectorAll('button, input[type=button], input[type=submit], [role=button], a')]
-      .find(e => e.offsetParent !== null && signsIn(e));
-    if (!b) continue;
-    b.scrollIntoView({block: 'center'});
-    const r = b.getBoundingClientRect();
-    return {filled, wantsCode, click: {x: r.x + r.width / 2, y: r.y + r.height / 2}};
-  }
-  return {filled, wantsCode};
+  if (enters || !button) return {filled, wantsCode};
+  button.scrollIntoView({block: 'center'});
+  const r = button.getBoundingClientRect();
+  return {filled, wantsCode, click: {x: r.x + r.width / 2, y: r.y + r.height / 2}};
 }"""
 # Clears every field still holding the password or the code (a failed sign-in leaves them on the page).
 _CLEAR = """(a) => {
@@ -167,6 +173,8 @@ async def _cdp(ws, method, params=None, _ids=iter(range(1, 10 ** 9))):
     await ws.send_json({"id": i, "method": method, "params": params or {}})
     async for msg in ws:
         d = msg.json()
+        if d.get("method") == "Page.javascriptDialogOpening":  # alert("Wrong password") would hold the page for good
+            await ws.send_json({"id": next(_ids), "method": "Page.handleJavaScriptDialog", "params": {"accept": False}})
         if d.get("id") == i:
             if "error" in d:
                 raise RuntimeError(d["error"].get("message", method))
@@ -200,14 +208,30 @@ async def _click(ws, at):
         await _cdp(ws, "Input.dispatchMouseEvent", {"type": kind, "button": "left", "clickCount": 1, **at})
 
 
+class NotASignIn(Exception):
+    """The page's button would pay, buy or order: nothing was filled."""
+
+
+async def _drop_page(endpoint, page_id):
+    """A fill that never ended may have left the password on the page: a blank tab takes its place."""
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as s:
+        await (await s.put(f"{endpoint}/json/new?about:blank")).read()
+        await (await s.get(f"{endpoint}/json/close/{page_id}")).read()
+
+
 async def fill_page(ws_url, site, username, password, code, settle=SETTLE):
     """Fill this step of the sign-in on the page at ws_url, submit it, then clear the secrets. (filled, wants_code)."""
     secrets = {"password": password or "\0none", "code": code or "\0none"}
     async with aiohttp.ClientSession() as s, s.ws_connect(ws_url, max_msg_size=0) as ws:
+        await _cdp(ws, "Page.enable")  # dialogs are reported, and closed by _cdp
         url, world = await _world(ws)  # read now: the page may have moved while the user was being asked
         if https_site(url, [site]) is None:
             return None, False
-        r = await _call(ws, _FILL, {"site": site, "username": username, "password": password, "code": code}, world)
+        args = {"site": site, "username": username, "password": password, "code": code}
+        button = ((await _call(ws, _FILL, {**args, "look": True}, world)) or {}).get("button") or ""
+        if PAY_PAGE.search(urlsplit(url).path) or MONEY_WORDS.search(button):  # our own Enter passes no purchase guard
+            raise NotASignIn
+        r = await _call(ws, _FILL, args, world)
         if not isinstance(r, dict) or r.get("error"):
             return None, False
         try:
@@ -280,7 +304,9 @@ class Vault:
 
     def _remember(self, site):
         if site not in (have := self._signed()):
-            self._used.write_text(json.dumps(sorted([*have, site])))
+            part = self._used.with_suffix(".part")
+            part.write_text(json.dumps(sorted([*have, site])))
+            part.replace(self._used)
 
     async def sign_in(self, sid):
         b = self._browsers.get(sid)
@@ -316,8 +342,15 @@ class Vault:
         code = totp(entry["totp"]) if entry.get("totp") else None
         self.bridge.filling.add(sid)  # no browser tool of this errand looks at the page meanwhile (hooks.py)
         try:
-            filled, wants_code = await self._fill(page["webSocketDebuggerUrl"], site, entry.get("username"),
-                                                  entry.get("password"), code)
+            filled, wants_code = await asyncio.wait_for(
+                self._fill(page["webSocketDebuggerUrl"], site, entry.get("username"), entry.get("password"), code),
+                FILL_LIMIT)
+        except NotASignIn:
+            return "This isn't a sign-in page: its button pays or orders, so nothing was filled. Open the site's sign-in page."
+        except asyncio.TimeoutError:
+            logger.warning(f"vault fill took too long ({sid[:8]}); its tab is closed")
+            await _drop_page(b.endpoint, page.get("id"))
+            return "The page stopped answering during sign-in, so its tab was closed. Open the sign-in page again."
         except Exception as e:
             logger.warning(f"vault fill failed ({sid[:8]}): {e!r}")
             return "Filling the sign-in failed. Take a snapshot and try sign_in once more."
@@ -412,7 +445,10 @@ def main(argv):
         keys.remove(site)
         print(f"Removed {site}.")
     elif cmd == "list":
-        print("\n".join(keys.sites()) or "No saved logins.")
+        sites = keys.sites()
+        if sites is None:
+            sys.exit("The keyring can't be read: is it unlocked, and is secret-tool installed?")
+        print("\n".join(sites) or "No saved logins.")
     else:
         sys.exit("usage: python vault.py add <site> | remove <site> | list")
 
