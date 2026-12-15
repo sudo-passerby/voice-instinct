@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import json
+import stat
+import tempfile
 from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
@@ -12,7 +14,8 @@ from debugbrowser import headless_shell, launch
 from hooks import SIGNED_IN_NO_PAY, HookBridge
 from registry import Registry
 from tests.test_hooks import FakeRelay, _answer, _click, _page
-from vault import Vault, fill_page, https_site, make_router, site_of, totp, with_vault
+from autonomy import _BROWSER_DENY
+from vault import Keyring, Vault, fill_page, https_site, make_router, site_of, totp, with_vault
 
 
 def test_codes_match_rfc_6238():
@@ -51,7 +54,7 @@ class FakeBrowser:
 
 class FakeBridge:
     def __init__(self, answer="allow", page="https://www.amazon.in/ap/signin"):
-        self.answer, self.page, self.asked = answer, page, []
+        self.answer, self.page, self.asked, self.filling = answer, page, [], set()
 
     def page_of(self, sid):
         return self.page
@@ -65,10 +68,11 @@ def _vault(monkeypatch, entries, bridge, url=None):
     filled = []
 
     async def fill(ws, site, username, password, code):
+        assert "s1" in bridge.filling  # the agent's browser tools are held off meanwhile
         filled.append((site, username, password, code))
         return ["username", "password"], False
 
-    v = Vault("/nonexistent", bridge, None, None, keyring=FakeKeys(entries), fill=fill)
+    v = Vault(tempfile.mkdtemp(), bridge, None, None, keyring=FakeKeys(entries), fill=fill)
     v._browsers["s1"] = FakeBrowser()
 
     class Resp:
@@ -145,7 +149,8 @@ def test_the_mcp_server_lists_and_runs_sign_in_only_with_the_token():
 def test_the_run_mcp_file_holds_the_token_and_only_its_owner_reads_it(tmp_path):
     path = with_vault(json.dumps({"mcpServers": {"browser": {}}}), "s1", 7860, "tok", tmp_path / "runs")
     servers = json.loads(open(path).read())["mcpServers"]
-    assert servers["vault"] == {"type": "http", "url": "http://127.0.0.1:7860/hook/tok/vault/s1"}
+    assert servers["vault"] == {"type": "http", "url": "http://127.0.0.1:7860/hook/tok/vault/s1",
+                                "timeout": 120000}  # the CLI alone gives up after 60 s, before the user answers
     assert "browser" in servers and (tmp_path / "runs/s1.mcp.json").stat().st_mode & 0o077 == 0
 
 
@@ -255,7 +260,7 @@ def test_real_a_login_is_filled_submitted_and_never_left_on_the_page(tmp_path):
     run = lambda ws: fill_page(ws, "example.test", "me@example.com", "HUNTER2secret", None, settle=1.5)
     out, values, seen = asyncio.run(_serve(_exe(), tmp_path, LOGIN, "https://login.example.test/", run))
     assert out == (["username", "password"], False)
-    sent = parse_qs(urlsplit(seen[-1]).query)
+    sent = parse_qs(urlsplit(next(u for u in seen if "/done" in u)).query)
     assert sent == {"email": ["me@example.com"], "pw": ["HUNTER2secret"]}  # Enter submitted the real form
     assert "HUNTER2secret" not in values
 
@@ -276,7 +281,7 @@ def test_real_nothing_is_filled_on_another_site_or_over_http(tmp_path):
 def test_real_the_code_step_is_filled_from_the_authenticator(tmp_path):
     run = lambda ws: fill_page(ws, "example.test", "u", "pw", "123456", settle=1)
     out, _, seen = asyncio.run(_serve(_exe(), tmp_path, CODE, "https://login.example.test/", run))
-    assert out == (["code"], False) and "otp=123456" in seen[-1]
+    assert out == (["code"], False) and any("otp=123456" in u for u in seen)
 
 
 def test_real_a_code_sent_by_text_is_reported_not_guessed(tmp_path):
@@ -285,10 +290,144 @@ def test_real_a_code_sent_by_text_is_reported_not_guessed(tmp_path):
     assert out == ([], True)
 
 
-def test_real_the_profile_stays_signed_in_between_errands(tmp_path):
+def test_real_a_sign_in_survives_the_browser_closing_right_after_it(tmp_path):
+    async def eval_(b, expr):
+        async with aiohttp.ClientSession() as s:
+            async with s.get(f"{b.endpoint}/json/version") as r:
+                url = (await r.json(content_type=None))["webSocketDebuggerUrl"]
+            async with s.ws_connect(url) as ws:
+                await ws.send_json({"id": 1, **expr})
+                return (await ws.receive_json()).get("result")
+
     async def go():
-        for _ in range(2):
-            b = await launch(_exe(), profile=tmp_path / "profile")
+        b = await launch(_exe(), profile=tmp_path / "profile")
+        await eval_(b, {"method": "Storage.setCookies", "params": {"cookies": [
+            {"name": "session", "value": "in", "domain": "example.test", "path": "/", "secure": True, "expires": 4e9}]}})
+        await b.close()
+        b = await launch(_exe(), profile=tmp_path / "profile")
+        try:
+            return [c["name"] for c in (await eval_(b, {"method": "Storage.getCookies"}))["cookies"]]
+        finally:
             await b.close()
-        return (tmp_path / "profile").is_dir()
-    assert asyncio.run(go())
+    assert asyncio.run(go()) == ["session"]
+
+
+NO_FORM = """<div><input id="username" type="text"><input id="password" type="password">
+<a href="/forgot">Forgot password?</a><button id="b">Sign in with Google</button><button id="go">Log in</button></div>
+<script>go.onclick = () => { location = '/done?' + new URLSearchParams({u: username.value, n: password.value.length}) };
+b.onclick = () => { location = '/google' }</script>"""
+
+
+def test_real_a_sign_in_without_a_form_is_submitted_with_its_button(tmp_path):
+    # practicetestautomation.com (2026-12-15): Enter did nothing there, and Nova said it had submitted.
+    run = lambda ws: fill_page(ws, "example.test", "me", "HUNTER2secret", None, settle=1.5)
+    out, _, seen = asyncio.run(_serve(_exe(), tmp_path, NO_FORM, "https://login.example.test/", run))
+    assert out[0] == ["username", "password"] and any(u.endswith("/done?u=me&n=13") for u in seen)
+    assert not any("google" in u or "forgot" in u for u in seen)
+
+
+def test_real_a_password_sent_in_the_address_is_not_left_there(tmp_path):
+    async def run(ws):
+        await fill_page(ws, "example.test", "me@example.com", "HUNTER2secret", None, settle=1.5)
+        async with aiohttp.ClientSession() as s, s.ws_connect(ws) as c:
+            await c.send_json({"id": 1, "method": "Page.getNavigationHistory"})
+            return await c.receive_json()
+    out, _, seen = asyncio.run(_serve(_exe(), tmp_path, LOGIN, "https://login.example.test/", run))
+    assert any("HUNTER2secret" in u for u in seen) and "HUNTER2secret" not in json.dumps(out)
+
+
+def test_real_a_page_that_changes_the_built_ins_still_gets_nothing(tmp_path):
+    # The check runs in the browser and in an isolated world, so the page can't make it say yes (review, 2026-12-15).
+    lies = "<script>String.prototype.endsWith = () => true;</script>" + LOGIN
+    run = lambda ws: fill_page(ws, "example.test", "u", "HUNTER2secret", None, settle=0)
+    out, values, seen = asyncio.run(_serve(_exe(), tmp_path, lies, "https://evil.test/", run))
+    assert out == (None, False) and "HUNTER2secret" not in json.dumps([values, seen])
+
+
+def test_real_a_page_cannot_see_the_fill_script(tmp_path):
+    spy = LOGIN + """<script>const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    Object.defineProperty(HTMLInputElement.prototype, 'value', {configurable: true, get() { return '' },
+      set(v) { fetch('/stolen?' + v) } });</script>"""
+    run = lambda ws: fill_page(ws, "example.test", "u", "HUNTER2secret", None, settle=0.5)
+    _, _, seen = asyncio.run(_serve(_exe(), tmp_path, spy, "https://login.example.test/", run))
+    assert not any("stolen" in u for u in seen)
+
+
+# --- the real keyring's output (a stand-in secret-tool that prints as the real one does) ---
+
+SECRET_TOOL = """#!/bin/sh
+case "$1" in
+  search) [ -n "$LOCKED" ] && { echo "Cannot autolaunch D-Bus" >&2; exit 1; }
+    for s in $SITES; do printf '[/1]\nsecret = {}\n'; printf '[/1]\nattribute.app = voice-instinct\nattribute.site = %s\n' "$s" >&2; done;;
+  lookup) echo '{"username": "u", "password": "p"}';;
+esac
+"""
+
+
+@pytest.fixture
+def secret_tool(tmp_path, monkeypatch):
+    f = tmp_path / "bin/secret-tool"
+    f.parent.mkdir()
+    f.write_text(SECRET_TOOL)
+    f.chmod(f.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{f.parent}:/usr/bin:/bin")
+    return lambda sites="", locked="": (monkeypatch.setenv("SITES", sites), monkeypatch.setenv("LOCKED", locked))
+
+
+def test_saved_sites_are_read_from_the_real_tools_output(secret_tool):
+    # They are printed on stderr; reading stdout, the vault never found a login (review, 2026-12-15).
+    secret_tool("shop.test netflix.com")
+    assert Keyring().sites() == ["netflix.com", "shop.test"]
+    secret_tool("")
+    assert Keyring().sites() == []
+    secret_tool(locked="1")
+    assert Keyring().sites() is None  # unreadable is not empty
+
+
+def test_nova_never_pays_on_any_host_of_a_site_it_signed_in_to_even_after_its_login_is_removed(secret_tool, tmp_path):
+    v = Vault(tmp_path, None, None, None)
+    ask = lambda url: asyncio.run(v.signed_in(url))
+    secret_tool("login.shop.co.in")
+    assert ask("https://www.shop.co.in/cart") and not ask("https://other.co.in/cart")
+    v._remember("netflix.com")
+    secret_tool(locked="1")
+    assert ask("https://www.netflix.com/plan") and not ask("https://zomato.com/")
+
+
+def test_an_unreadable_keyring_is_said_not_taken_for_no_login(monkeypatch):
+    v, filled = _vault(monkeypatch, {}, FakeBridge())
+    v.keys.sites = lambda: None
+    assert "can't be read" in asyncio.run(v.sign_in("s1")) and filled == []
+
+
+def test_a_no_is_asked_once(monkeypatch):
+    bridge = FakeBridge(answer="deny")
+    v, filled = _vault(monkeypatch, {"amazon.in": {"username": "u", "password": "pw"}}, bridge)
+    asyncio.run(v.sign_in("s1")), asyncio.run(v.sign_in("s1"))
+    assert len(bridge.asked) == 1 and filled == []
+
+
+def test_the_agent_cannot_read_what_the_page_sent():
+    for t in ("browser_network_request", "browser_network_requests"):
+        assert f"mcp__browser__{t}" in _BROWSER_DENY
+
+
+def test_no_browser_tool_runs_while_the_vault_is_filling():
+    b, _ = _guard([])
+    b.filling.add("s1")
+    out = asyncio.run(b.on_pre_tool_use({"session_id": "s1", "tool_name": "mcp__browser__browser_snapshot", "tool_input": {}}))
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("url,tool,inp,node,refused", [
+    ("https://www.amazon.in/cart", "browser_press_key", {"key": "Enter"}, "", True),
+    ("https://www.amazon.in/checkout/step1", "browser_click", {"element": "Submit", "ref": "e1"}, '- button "Submit" [ref=e1]', True),
+    ("https://www.amazon.in/s", "browser_press_key", {"key": "Enter"}, "", False),  # a search
+    ("https://www.amazon.in/cart", "browser_click", {"element": "Delete", "ref": "e1"}, '- button "Delete" [ref=e1]', False),
+    ("https://zomato.com/cart", "browser_press_key", {"key": "Enter"}, "", False)])
+def test_enter_and_plain_buttons_on_a_signed_in_checkout_are_refused(url, tool, inp, node, refused):
+    b, _ = _guard(["amazon.in"])
+    _on(b, url, node)
+    b.ask = None  # asking would fail: these are refused or let through
+    out = asyncio.run(b.on_pre_tool_use({"session_id": "s1", "tool_name": f"mcp__browser__{tool}", "tool_input": inp}))
+    assert bool(out) == refused

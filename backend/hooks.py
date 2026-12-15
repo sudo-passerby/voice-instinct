@@ -8,6 +8,7 @@ import re
 import secrets
 import stat
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
 from loguru import logger
@@ -208,6 +209,17 @@ def describe(tool_name, tool_input, page=None, real=None):
     return f"{tool_name}: {detail}"
 
 
+_PAY_PAGE = re.compile(r"/(cart|basket|bag|checkout|payments?|pay|billing|buy|place-?order|order/?(new|review|confirm))\b", re.I)
+_GO_ON = re.compile(r"^\W*(submit|continue|confirm|proceed|next|done|ok|yes|place|complete|finish)\b", re.I)
+
+
+def _goes_on(tool, inp, nodes):
+    """Enter, a submitted text box, or a click on a button whose name only says "go on"."""
+    if str(tool).endswith(("_press_key", "_keydown")):
+        return str(inp.get("key", "")).lower() in ("enter", "numpadenter", "return", " ", "space")
+    return bool(inp.get("submit")) or any(_GO_ON.search(n[1] or n[2] or "") for n in nodes)
+
+
 # A site with a saved login is signed in to in the errand browser (vault.py), and may have a saved card: no paying
 # step goes ahead there at all, asked or not, until Nova pays with one-time cards (#7).
 SIGNED_IN_NO_PAY = ("You're signed in to this site and it may charge a saved card, so Nova never pays here. Stop "
@@ -219,6 +231,7 @@ class HookBridge:
         """signed_in: async (url) -> True when the page is on a site with a saved login (vault.Vault.signed_in)."""
         self.reg, self.relay, self.timeout, self.signed_in = registry, relay, permission_timeout, signed_in
         self._waiters: dict[int, asyncio.Future] = {}
+        self.filling: set[str] = set()  # sessions whose page the vault is filling right now (vault.sign_in)
         self._pages: dict[str, str] = {}  # session -> the page its browser last reported (PostToolUse)
         self._snapshots: dict[str, str] = {}  # session -> its latest full page snapshot's text
         self._roots: dict[str, Path] = {}  # session -> the errand folder delegate made for its run (register_run)
@@ -324,6 +337,8 @@ class HookBridge:
         guard can't see on the page, is refused with what to do instead."""
         sid, inp = p.get("session_id"), p.get("tool_input") if isinstance(p.get("tool_input"), dict) else {}
         tool = p.get("tool_name")
+        if sid in self.filling:  # the password is on the page for these few seconds
+            return pre_tool_response(None, "The vault is signing in on this page. Wait for sign_in to return, then go on.")
         if "filename" in inp:
             return pre_tool_response(None, NO_FILENAME)
         if not _GATED.match(str(tool)):
@@ -341,6 +356,10 @@ class HookBridge:
             logger.info(f"hook PreToolUse: a ref not on the page's snapshot, refused ({str(sid)[:8]})")
             return pre_tool_response(None, RESNAPSHOT)
         nodes = [n for f in found for n in f]  # each ref's node, then the button or link it is inside
+        if self.signed_in and _PAY_PAGE.search(urlsplit(page or "").path) and _goes_on(tool, inp, nodes) \
+                and await self.signed_in(page):  # Enter, or a plain "Submit", on a cart or checkout page
+            logger.info(f"hook PreToolUse: a step on a signed-in site's checkout, refused ({str(sid)[:8]})")
+            return pre_tool_response(None, SIGNED_IN_NO_PAY)
         if not (dialog or MONEY_WORDS.search(" ".join([_browser_target(inp), page or "",
                                                          *(" ".join(n) for n in nodes)]))):
             return {}

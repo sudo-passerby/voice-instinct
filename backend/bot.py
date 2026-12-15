@@ -218,7 +218,8 @@ async def bot(runner_args: RunnerArguments):
         tools += [*make_tools(backend, registry, _run_settings, on_finish=bridge.expire_session,
                              workspace_root=Path(cfg.workspace_dir).expanduser(), steps=STEPS, budget=BUDGET,
                              memory=MEMORY, lock=ERRANDS, bridge=bridge, folders=FOLDERS, vault=VAULT,
-                             vault_mcp=lambda mcp, sid: with_vault(mcp, sid, HOOK_PORT, HOOK_TOKEN, DATA / "runs")),
+                             vault_mcp=lambda mcp, sid: with_vault(mcp, sid, HOOK_PORT, HOOK_TOKEN, DATA / "runs",
+                                                                  wait=cfg.permission_timeout + 30)),
                  *make_bridge_tools(bridge, relay, registry, backend, names=name_words(cfg.wake_phrases)),
                  *make_folder_tools(FOLDERS, bridge, registry, Path.home())]
     else:
