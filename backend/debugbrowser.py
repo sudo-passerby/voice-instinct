@@ -16,6 +16,8 @@ from pathlib import Path
 
 import aiohttp
 
+from loguru import logger
+
 from autonomy import resolver_rules
 from claude_cli import _agent_env
 
@@ -41,7 +43,21 @@ class Browser:
     def endpoint(self):
         return f"http://127.0.0.1:{self.port}"
 
+    async def _quit(self):
+        """Ask Chromium to close, so it writes its cookies first: killed right after a sign-in, it loses them."""
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as s:
+            async with s.get(f"{self.endpoint}/json/version") as r:
+                url = (await r.json(content_type=None))["webSocketDebuggerUrl"]
+            async with s.ws_connect(url) as ws:
+                await ws.send_json({"id": 1, "method": "Browser.close"})
+                await asyncio.wait_for(self.proc.wait(), 5)
+
     async def close(self):
+        if self.keep and self.port and self.proc.returncode is None:
+            try:
+                await self._quit()
+            except Exception as e:  # killed below instead
+                logger.warning(f"the vault browser did not close by itself: {e!r}")
         try:
             os.killpg(self.proc.pid, signal.SIGKILL)  # its renderer and GPU children too
         except ProcessLookupError:

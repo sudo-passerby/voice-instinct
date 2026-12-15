@@ -64,7 +64,9 @@ def resolver_rules():
 # browser_evaluate: page JS could click "Pay" without the purchase guard (hooks.PRE_TOOL_MATCHER) seeing it.
 _BROWSER_DENY = ("mcp__browser__browser_run_code_unsafe", "mcp__browser__browser_file_upload",
                  "mcp__browser__browser_drop",  # its paths= reads local files into the page, like file_upload
-                 "mcp__browser__browser_evaluate")
+                 "mcp__browser__browser_evaluate",
+                 # They show what the page sent, the password of a sign-in included (vault.py).
+                 "mcp__browser__browser_network_request", "mcp__browser__browser_network_requests")
 
 
 def _fs(p: Path, home: Path) -> str:

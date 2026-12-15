@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 import aiohttp
 from fastapi import APIRouter, HTTPException, Request
@@ -40,6 +40,8 @@ def _secret_tool(*args, secret=None):
         r = subprocess.run(["secret-tool", *args], input=secret, capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
+    if args[0] == "search":  # it prints the attributes (the site) on stderr and the secret on stdout
+        return r.stderr if r.returncode == 0 or not r.stderr.strip() else None
     return r.stdout if r.returncode == 0 else None
 
 
@@ -57,7 +59,10 @@ class Keyring:
             return None
 
     def sites(self):
-        out = _secret_tool("search", "--all", "app", APP) or ""
+        """Every saved site. None when the keyring can't be read: not the same as having none (Vault.signed_in)."""
+        out = _secret_tool("search", "--all", "app", APP)
+        if out is None:
+            return None
         return sorted({line.split("=", 1)[1].strip() for line in out.splitlines()
                        if line.startswith("attribute.site")})
 
@@ -71,6 +76,14 @@ def site_of(host, sites):
     """The saved site a page's host belongs to: the host itself or a parent domain (www.amazon.in -> amazon.in)."""
     host = (host or "").lower().rstrip(".")
     return next((s for s in sorted(sites, key=len, reverse=True) if host == s or host.endswith("." + s)), None)
+
+
+def domain(host):
+    """The host's registrable domain, near enough (shop.co.in for www.shop.co.in): only the no-pay rule uses it,
+    where matching too much is the safe side."""
+    parts = (host or "").lower().rstrip(".").split(".")
+    n = 3 if len(parts) > 2 and len(parts[-1]) == 2 and len(parts[-2]) <= 3 else 2
+    return ".".join(parts[-n:])
 
 
 def https_site(url, sites):
@@ -88,9 +101,11 @@ def totp(secret_b32, now=None, step=30, digits=6):
 
 # --- filling the page over CDP ---
 
-# Runs in the page. Refuses unless the page itself is https on the saved site. Fills what this step of the sign-in
+# Runs in an isolated world of the page's top frame (_world): the page can neither see it nor change the built-ins it
+# uses, and a navigation ends it. Refuses unless the page itself is https on the saved site. Fills what this step of the sign-in
 # shows (many sites ask for the username, then the password, then the code, on separate pages) and focuses the
-# last field filled, for the Enter key that submits it. Never clicks anything.
+# last field filled, for the Enter key that submits it. Where Enter would do nothing (no form with a submit button), it
+# gives the place of the sign-in button, for a click.
 _FILL = """(a) => {
   const h = location.hostname;
   if (location.protocol !== 'https:' || !(h === a.site || h.endsWith('.' + a.site))) return {error: 'wrong-site'};
@@ -115,7 +130,23 @@ _FILL = """(a) => {
   if (pw) { set(pw, a.password); filled.push('password'); }
   if (code && a.code && !pw) { set(code, a.code); filled.push('code'); }
   const wantsCode = !!code && !pw && !a.code;
-  if (filled.length) (filled.includes('password') ? pw : filled.includes('code') ? code : user).focus();
+  if (!filled.length) return {filled, wantsCode};
+  const last = filled.includes('password') ? pw : filled.includes('code') ? code : user;
+  last.focus();
+  const submits = e => e.matches('button:not([type]), button[type=submit], input[type=submit], input[type=image]');
+  if (last.form && [...last.form.elements].some(e => submits(e)) || last.form?.querySelector('input[type=image]'))
+    return {filled, wantsCode};
+  const label = e => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim();
+  const signsIn = e => /^(sign.?in|log.?in|submit|continue|next|verify|proceed)\\b/i.test(label(e))
+    && !/google|apple|facebook|microsoft|github|sso/i.test(label(e));
+  for (let box = last.parentElement; box; box = box.parentElement) {
+    const b = [...box.querySelectorAll('button, input[type=button], input[type=submit], [role=button], a')]
+      .find(e => e.offsetParent !== null && signsIn(e));
+    if (!b) continue;
+    b.scrollIntoView({block: 'center'});
+    const r = b.getBoundingClientRect();
+    return {filled, wantsCode, click: {x: r.x + r.width / 2, y: r.y + r.height / 2}};
+  }
   return {filled, wantsCode};
 }"""
 # Clears every field still holding the password or the code (a failed sign-in leaves them on the page).
@@ -143,9 +174,16 @@ async def _cdp(ws, method, params=None, _ids=iter(range(1, 10 ** 9))):
     raise RuntimeError("the browser closed the connection")
 
 
-async def _call(ws, fn, arg):
+async def _world(ws):
+    """(url, context) of the page's top frame: its address as the browser has it, and an isolated world in it."""
+    frame = (await _cdp(ws, "Page.getFrameTree"))["frameTree"]["frame"]
+    made = await _cdp(ws, "Page.createIsolatedWorld", {"frameId": frame["id"], "worldName": "vault"})
+    return frame["url"], made["executionContextId"]
+
+
+async def _call(ws, fn, arg, context):
     r = await _cdp(ws, "Runtime.evaluate", {"expression": f"({fn})({json.dumps(arg)})", "returnByValue": True,
-                                            "awaitPromise": True})
+                                            "awaitPromise": True, "contextId": context})
     if "exceptionDetails" in r:
         raise RuntimeError("the page refused the script")
     return r.get("result", {}).get("value")
@@ -157,21 +195,35 @@ async def _enter(ws):
                                                   "windowsVirtualKeyCode": 13, **({"text": "\r"} if kind == "keyDown" else {})})
 
 
+async def _click(ws, at):
+    for kind in ("mousePressed", "mouseReleased"):
+        await _cdp(ws, "Input.dispatchMouseEvent", {"type": kind, "button": "left", "clickCount": 1, **at})
+
+
 async def fill_page(ws_url, site, username, password, code, settle=SETTLE):
     """Fill this step of the sign-in on the page at ws_url, submit it, then clear the secrets. (filled, wants_code)."""
     secrets = {"password": password or "\0none", "code": code or "\0none"}
     async with aiohttp.ClientSession() as s, s.ws_connect(ws_url, max_msg_size=0) as ws:
-        r = await _call(ws, _FILL, {"site": site, "username": username, "password": password, "code": code})
+        url, world = await _world(ws)  # read now: the page may have moved while the user was being asked
+        if https_site(url, [site]) is None:
+            return None, False
+        r = await _call(ws, _FILL, {"site": site, "username": username, "password": password, "code": code}, world)
         if not isinstance(r, dict) or r.get("error"):
             return None, False
         try:
             if r["filled"]:
-                await _enter(ws)
+                await (_click(ws, r["click"]) if r.get("click") else _enter(ws))
                 await asyncio.sleep(settle)
         finally:  # whatever happened, the password never stays on a page the agent will snapshot
             for _ in range(3):
                 try:
-                    if not await _call(ws, _CLEAR, secrets):
+                    url, world = await _world(ws)
+                    if any(x and x in unquote_plus(url) for x in (password, code)):  # a form that sends by GET
+                        await _cdp(ws, "Page.navigate", {"url": f"https://{urlsplit(url).netloc}/"})
+                        await asyncio.sleep(1)
+                        await _cdp(ws, "Page.resetNavigationHistory")
+                        continue
+                    if not await _call(ws, _CLEAR, secrets, world):
                         break
                 except RuntimeError:  # mid-navigation: the old page and its fields are gone
                     await asyncio.sleep(0.5)
@@ -189,7 +241,10 @@ class Vault:
         self.profile = Path(data_dir) / "browser-profile"
         self.bridge, self._launch, self.exe = bridge, launch, exe
         self.keys, self._fill = keyring or Keyring(), fill
-        self._browsers, self._approved = {}, {}  # session -> its browser; session -> sites the user said yes to
+        self._browsers = {}  # session -> its browser
+        self._answers = {}  # session -> {site: True (yes) or False (no)}: each is asked once per errand
+        # Every site ever signed in to. Its cookies outlive a removed login and a locked keyring, so the no-pay rule does.
+        self._used = Path(data_dir) / "vault-sites.json"
 
     async def open(self, sid):
         """The errand browser for this run: our Chromium on the shared, signed-in profile. None: not installed,
@@ -206,14 +261,26 @@ class Vault:
         return b
 
     async def close(self, sid):
-        self._approved.pop(sid, None)
+        self._answers.pop(sid, None)
         if b := self._browsers.pop(sid, None):
             await b.close()
 
     async def signed_in(self, url):
-        """The page is on a site with a saved login (any scheme: http is still the same account)."""
+        """The page is on a site (any of its hosts, any scheme) with a saved login, or one Nova has signed in to."""
         host = urlsplit(url or "").hostname
-        return bool(host) and site_of(host, await asyncio.to_thread(self.keys.sites)) is not None
+        if not host:
+            return False
+        return domain(host) in {domain(s) for s in [*(await asyncio.to_thread(self.keys.sites) or []), *self._signed()]}
+
+    def _signed(self):
+        try:
+            return json.loads(self._used.read_text())
+        except (OSError, ValueError):
+            return []
+
+    def _remember(self, site):
+        if site not in (have := self._signed()):
+            self._used.write_text(json.dumps(sorted([*have, site])))
 
     async def sign_in(self, sid):
         b = self._browsers.get(sid)
@@ -226,6 +293,8 @@ class Vault:
         if page is None:
             return "No page is open. Open the site's sign-in page first."
         url, sites = page.get("url", ""), await asyncio.to_thread(self.keys.sites)
+        if sites is None:
+            return "The saved logins can't be read (is the keyring unlocked, and secret-tool installed?). Stop and report that."
         site = https_site(url, sites)
         if site is None:
             host = urlsplit(url).hostname or url
@@ -236,19 +305,24 @@ class Vault:
         entry = await asyncio.to_thread(self.keys.get, site)
         if not entry:
             return f"The saved login for {site} could not be read (is the keyring unlocked?)."
-        if site not in self._approved.setdefault(sid, set()):
+        answers = self._answers.setdefault(sid, {})
+        if site not in answers:
             answer = await self.bridge.ask(sid, "permission", f"sign in to {site} with your saved login "
                                            f"({entry.get('username', '')})", "vault_sign_in", {"site": site})
-            if answer != "allow":
-                return "The user did not allow signing in. Don't try again in this errand."
-            self._approved[sid].add(site)
+            answers[site] = answer == "allow"
+        if not answers[site]:
+            return "The user did not allow signing in. Don't try again in this errand."
+        self._remember(site)  # before the fill: from here on it may be signed in
         code = totp(entry["totp"]) if entry.get("totp") else None
+        self.bridge.filling.add(sid)  # no browser tool of this errand looks at the page meanwhile (hooks.py)
         try:
             filled, wants_code = await self._fill(page["webSocketDebuggerUrl"], site, entry.get("username"),
                                                   entry.get("password"), code)
         except Exception as e:
             logger.warning(f"vault fill failed ({sid[:8]}): {e!r}")
             return "Filling the sign-in failed. Take a snapshot and try sign_in once more."
+        finally:
+            self.bridge.filling.discard(sid)
         logger.info(f"vault: filled {filled} on {site} ({sid[:8]})")
         if filled is None:
             return "This page isn't on the saved site, so nothing was filled."
@@ -257,8 +331,8 @@ class Vault:
                     "sign-in needs that code.")
         if not filled:
             return "No sign-in fields on this page. Open the sign-in page, then call sign_in again."
-        return (f"Filled {' and '.join(filled)} and submitted. Take a snapshot: if the site asks for the next "
-                "step (a password or a 6-digit code), call sign_in again.")
+        return (f"Filled {' and '.join(filled)} and pressed sign in. Take a snapshot to see if it worked: if "
+                "the site asks for the next step (a password or a 6-digit code), call sign_in again.")
 
 
 TOOL = {"name": "sign_in", "description": (
@@ -302,11 +376,13 @@ def make_router(vault, token):
     return router
 
 
-def with_vault(mcp_json, sid, port, token, runs_dir):
+def with_vault(mcp_json, sid, port, token, runs_dir, wait=120):
     """The run's --mcp-config with the vault server added, written 0600 under runs/ (denied to the agent): its URL
-    holds the hook token. Returns the file's path."""
+    holds the hook token. wait: seconds a sign_in may take, the user's answer included (the claude CLI gives up on an
+    HTTP tool after 60 s by itself). Returns the file's path."""
     servers = json.loads(mcp_json)
-    servers["mcpServers"]["vault"] = {"type": "http", "url": f"http://127.0.0.1:{port}/hook/{token}/vault/{sid}"}
+    servers["mcpServers"]["vault"] = {"type": "http", "url": f"http://127.0.0.1:{port}/hook/{token}/vault/{sid}",
+                                    "timeout": int(wait * 1000)}
     Path(runs_dir).mkdir(parents=True, exist_ok=True)
     path = Path(runs_dir) / f"{sid}.mcp.json"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

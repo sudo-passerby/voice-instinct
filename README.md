@@ -87,7 +87,7 @@ nor change that file.
 - The vault: Nova can sign in to sites for you, like Instinct's Vault. Add a login from a terminal (it's
   never said aloud): `cd backend && uv run python vault.py add amazon.in` (also `list` and `remove <site>`).
   It asks for the username, the password and, optionally, the authenticator secret behind the site's 2FA QR
-  code, so Nova can make the 6-digit codes. Logins live in your system keyring (`secret-tool`). When an errand
+  code, so Nova can make the 6-digit codes. Logins live in your system keyring (`secret-tool`: the `libsecret` package on Arch and Fedora, `libsecret-tools` on Debian and Ubuntu). When an errand
   reaches a sign-in page it calls `sign_in`, Nova asks you once per site per errand, and the backend fills
   and submits the form itself: the agent never sees the password. A login is filled only on an https page
   of the site it was saved for. Page snapshots show a typed password, so it is cleared from the page before
