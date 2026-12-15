@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Request
 from loguru import logger
 
-from confirm import MONEY_WORDS, names_a_cancellation
+from confirm import MONEY_WORDS, PAY_PAGE, names_a_cancellation
 from debugbrowser import _texts, page_url
 
 _EVENTS = ("PermissionRequest", "Stop", "SessionEnd", "SessionStart")
@@ -209,8 +209,7 @@ def describe(tool_name, tool_input, page=None, real=None):
     return f"{tool_name}: {detail}"
 
 
-_PAY_PAGE = re.compile(r"/(cart|basket|bag|checkout|payments?|pay|billing|buy|place-?order|order/?(new|review|confirm))\b", re.I)
-_GO_ON = re.compile(r"^\W*(submit|continue|confirm|proceed|next|done|ok|yes|place|complete|finish)\b", re.I)
+_GO_ON = re.compile(r"^\W*(submit|continue|confirm|proceed|next|done|ok|yes|place|complete|finish)\b(?!.*\b(shopping|browsing|cancel|stop|end)\b)", re.I)
 
 
 def _goes_on(tool, inp, nodes):
@@ -356,7 +355,7 @@ class HookBridge:
             logger.info(f"hook PreToolUse: a ref not on the page's snapshot, refused ({str(sid)[:8]})")
             return pre_tool_response(None, RESNAPSHOT)
         nodes = [n for f in found for n in f]  # each ref's node, then the button or link it is inside
-        if self.signed_in and _PAY_PAGE.search(urlsplit(page or "").path) and _goes_on(tool, inp, nodes) \
+        if self.signed_in and PAY_PAGE.search(urlsplit(page or "").path) and _goes_on(tool, inp, nodes) \
                 and await self.signed_in(page):  # Enter, or a plain "Submit", on a cart or checkout page
             logger.info(f"hook PreToolUse: a step on a signed-in site's checkout, refused ({str(sid)[:8]})")
             return pre_tool_response(None, SIGNED_IN_NO_PAY)

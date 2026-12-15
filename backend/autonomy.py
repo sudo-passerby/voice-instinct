@@ -66,7 +66,8 @@ _BROWSER_DENY = ("mcp__browser__browser_run_code_unsafe", "mcp__browser__browser
                  "mcp__browser__browser_drop",  # its paths= reads local files into the page, like file_upload
                  "mcp__browser__browser_evaluate",
                  # They show what the page sent, the password of a sign-in included (vault.py).
-                 "mcp__browser__browser_network_request", "mcp__browser__browser_network_requests")
+                 "mcp__browser__browser_network_request", "mcp__browser__browser_network_requests",
+                 "mcp__browser__browser_console_messages")
 
 
 def _fs(p: Path, home: Path) -> str:
@@ -127,6 +128,7 @@ def sandbox_settings(home, app_dir, data_dir, hook_port=7860, errand=True, grant
     dirs = [home / d for d in _SECRET_DIRS] + [data_dir / "runs", data_dir / "browser-profile"] + ([data_dir / "memory/journal"] if errand else [])
     files = [home / f for f in _SECRET_FILES] + [
         app_dir / ".env", data_dir / "hook-token", data_dir / "harness.db", data_dir / "folders.json",
+        data_dir / "vault-sites.json",  # the sites Nova never pays on
         data_dir / "harness.db-wal", data_dir / "harness.db-shm"]  # WAL mode keeps recent writes here
     deny = [f"Edit({_rule(data_dir / 'memory', home)}/**)"] if errand else []
     for p in dirs:
