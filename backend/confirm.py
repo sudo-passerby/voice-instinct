@@ -46,6 +46,8 @@ def _words(reply: str, names=()) -> list[str]:
 
 # A step that may spend money or commit the user (hooks.py's purchase guard). Whole words: "add to cart", "reorder"
 # and "bookmark" stay unmatched. Keep README.md's list in step with this one.
+# A cart, checkout or payment page, by its address's path.
+PAY_PAGE = re.compile(r"/(cart|basket|bag|checkout|payments?|pay|billing|buy|place-?order|order/?(new|review|confirm))\b", re.I)
 MONEY_WORDS = re.compile(r"\b(pay|payment|buy|purchase|complete purchase|order|checkout|check out|subscribe"
                          r"|subscription|trial|upgrade|renew|confirm|confirm booking|book|booking|book now"
                          r"|complete booking|reserve|reservation|request ride|get tickets|donate|bid|place bid)\b",
